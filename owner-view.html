@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Owner and CA view (read only) – Schanchyita</title>
+<style>
+:root{--bg:#f7f8fa;--fg:#1f2430;--muted:#5b6475;--card:#fff;--line:#e3e6eb;--accent:#8a6d1d;--good:#11845b;--bad:#b42318}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 -apple-system,Segoe UI,Roboto,Arial,sans-serif}
+header{background:#12151c;color:#e8eaf0;padding:14px 20px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}
+header h1{font-size:18px;margin:0;color:#e0b94a}
+main{max-width:1000px;margin:0 auto;padding:18px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin:14px 0}
+h2{font-size:16px;margin:0 0 10px;color:var(--accent)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}
+.kpi{background:var(--bg);border-radius:10px;padding:12px}
+.kpi b{display:block;font-size:18px;margin-top:4px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:7px 6px;border-bottom:1px solid var(--line)}
+th{color:var(--muted);font-weight:600}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+input,select,button{font:inherit;padding:8px 10px;border-radius:8px;border:1px solid #cfd4dc}
+button{background:var(--accent);color:#fff;border:none;cursor:pointer}
+button.ghost{background:#fff;color:var(--accent);border:1px solid var(--accent)}
+.muted{color:var(--muted);font-size:13px}
+.neg{color:var(--bad)} .pos{color:var(--good)}
+#login{max-width:360px;margin:60px auto}
+.hidden{display:none}
+.err{color:var(--bad);margin-top:8px}
+.note{background:#fff8e6;border:1px solid #f1d98a;border-radius:10px;padding:10px 12px;font-size:13px}
+</style></head>
+<body>
+<header>
+  <h1>Schanchyita – Owner and CA view <span class="muted" style="color:#9aa3b5">(read only)</span></h1>
+  <button id="logout" class="ghost hidden" onclick="logout()">Sign out</button>
+</header>
+
+<main>
+  <!-- LOGIN -->
+  <section id="login" class="card">
+    <h2>Sign in</h2>
+    <p class="muted">Use the owner's email and password. This page only reads data. It cannot change anything.</p>
+    <input id="email" type="email" placeholder="Email" style="width:100%;margin:6px 0">
+    <input id="password" type="password" placeholder="Password" style="width:100%;margin:6px 0">
+    <button onclick="signIn()" style="width:100%;margin-top:6px">Sign in</button>
+    <div id="loginErr" class="err"></div>
+  </section>
+
+  <!-- DASHBOARD -->
+  <section id="app" class="hidden">
+    <div class="card" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      <label>Month <input id="month" type="month"></label>
+      <button onclick="loadAll()">Refresh</button>
+      <span id="status" class="muted"></span>
+    </div>
+
+    <div class="card">
+      <h2>Profit and loss</h2>
+      <div class="grid" id="pl"></div>
+      <p class="muted">Revenue and purchases exclude GST. Cost of goods sold is not yet adjusted for stock.</p>
+    </div>
+
+    <div class="card">
+      <h2>Balance sheet (today)</h2>
+      <div class="grid" id="bs"></div>
+    </div>
+
+    <div class="card">
+      <h2>GSTR-3B summary <span class="muted">(shown only for registered shops)</span></h2>
+      <div id="gst"></div>
+    </div>
+
+    <div class="card">
+      <h2>Sales register <button class="ghost" onclick="csv('sales')" style="float:right">Download CSV</button></h2>
+      <div id="sales"></div>
+    </div>
+
+    <div class="card">
+      <h2>Purchase register <button class="ghost" onclick="csv('purchases')" style="float:right">Download CSV</button></h2>
+      <div id="purchases"></div>
+    </div>
+
+    <div class="card">
+      <h2>Expenses <button class="ghost" onclick="csv('expenses')" style="float:right">Download CSV</button></h2>
+      <div id="expenses"></div>
+    </div>
+
+    <div class="card">
+      <h2>Cash and bank accounts</h2>
+      <div id="accounts"></div>
+    </div>
+
+    <div class="note">Read-only view. Figures come from the same database as the app. Check them with your CA before filing anything.</div>
+  </section>
+</main>
+
+<script>
+// ---- CONFIGURATION (fill in from Supabase: Project Settings > API) ----
+// Use the PUBLIC (anon / publishable) key only. Never the service_role key.
+const SUPABASE_URL = "https://sjbxmejnhgeuyonbvwqq.supabase.co";
+const ANON_KEY = "PASTE_ANON_KEY_HERE";
+
+let token = null, rows = {};
+const $ = id => document.getElementById(id);
+const money = v => (Number(v) || 0).toLocaleString('en-IN', {minimumFractionDigits:2, maximumFractionDigits:2});
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+async function api(path, opts = {}) {
+  const res = await fetch(SUPABASE_URL + path, {
+    ...opts,
+    headers: { apikey: ANON_KEY, Authorization: 'Bearer ' + (token || ANON_KEY), 'Content-Type': 'application/json', ...(opts.headers||{}) }
+  });
+  const text = await res.text();
+  let body; try { body = text ? JSON.parse(text) : null; } catch { body = text; }
+  if (!res.ok) throw new Error((body && (body.message || body.error_description || body.msg)) || ('HTTP ' + res.status));
+  return body;
+}
+
+async function signIn() {
+  $('loginErr').textContent = '';
+  try {
+    const d = await api('/auth/v1/token?grant_type=password', {
+      method: 'POST', body: JSON.stringify({ email: $('email').value.trim(), password: $('password').value })
+    });
+    token = d.access_token;
+    sessionStorage.setItem('owner_view_token', token);
+    showApp();
+  } catch (e) { $('loginErr').textContent = 'Sign in failed: ' + e.message; }
+}
+
+function logout() { token = null; sessionStorage.removeItem('owner_view_token'); location.reload(); }
+
+function showApp() {
+  $('login').classList.add('hidden'); $('app').classList.remove('hidden'); $('logout').classList.remove('hidden');
+  const now = new Date(); $('month').value = now.toISOString().slice(0,7);
+  loadAll();
+}
+
+async function read(view, query = '') {
+  return api('/rest/v1/' + view + '?select=*' + query, { headers: { Accept: 'application/json' } });
+}
+
+async function loadAll() {
+  const m = $('month').value; $('status').textContent = 'Loading…';
+  try {
+    const [pl, bs, gst, sales, purch, exp, acc] = await Promise.all([
+      read('profit_loss_full_monthly', '&month=eq.' + m),
+      read('balance_sheet_now'),
+      read('gst3b_monthly_summary', '&month=eq.' + m),
+      read('accounts_sales_register', '&invoice_date=like.*' + mmyyyy(m) + '*&order=invoice_date.desc'),
+      read('accounts_purchase_register', '&bill_date=like.*' + mmyyyy(m) + '*&order=bill_date.desc'),
+      read('accounts_expense_register', '&expense_date=like.*' + mmyyyy(m) + '*&order=expense_date.desc'),
+      read('account_balances')
+    ]);
+    renderPL(pl[0]); renderBS(bs[0]); renderGST(gst[0]);
+    renderTable('sales', sales, [['Date','invoice_date'],['No.','invoice_number'],['Customer','customer_name'],['Taxable','taxable_total','num'],['Total','total','num']]);
+    renderTable('purchases', purch, [['Date','bill_date'],['Supplier','supplier_name'],['Invoice','supplier_invoice_no'],['Taxable','taxable_total','num'],['Total','grand_total','num']]);
+    renderTable('expenses', exp, [['Date','expense_date'],['Category','category'],['Description','description'],['Amount','amount','num']]);
+    renderTable('accounts', acc, [['Account','account_name'],['Type','account_type'],['Balance','balance','num']]);
+    $('status').textContent = 'Updated ' + new Date().toLocaleTimeString('en-IN');
+  } catch (e) { $('status').textContent = 'Error: ' + e.message; }
+}
+
+function mmyyyy(m) { const [y, mo] = m.split('-'); return mo + '-' + y; }
+
+function kpi(label, value, cls = '') { return `<div class="kpi">${esc(label)}<b class="${cls}">₹${money(value)}</b></div>`; }
+
+function renderPL(r) {
+  if (!r) { $('pl').innerHTML = '<p class="muted">No data for this month.</p>'; return; }
+  $('pl').innerHTML = kpi('Revenue (excl. GST)', r.revenue_excl_gst)
+    + kpi('Purchases (excl. GST)', r.purchases_excl_gst)
+    + kpi('Gross profit', r.gross_profit, r.gross_profit >= 0 ? 'pos' : 'neg')
+    + kpi('Expenses', r.expenses_total)
+    + kpi('Net profit (from sales)', r.net_profit, r.net_profit >= 0 ? 'pos' : 'neg')
+    + kpi('Other income', r.other_income)
+    + kpi('Net profit with other income', r.net_profit_with_other_income, r.net_profit_with_other_income >= 0 ? 'pos' : 'neg');
+}
+
+function renderBS(r) {
+  if (!r) { $('bs').innerHTML = '<p class="muted">No data.</p>'; return; }
+  $('bs').innerHTML = kpi('Cash and bank', r.cash_and_bank) + kpi('Stock (purchase price)', r.stock_value)
+    + kpi('Customer dues', r.customer_dues) + kpi('Total assets', r.total_assets)
+    + kpi('Liabilities', r.liabilities) + kpi('Net worth', r.net_worth, r.net_worth >= 0 ? 'pos' : 'neg');
+}
+
+function renderGST(r) {
+  if (!r) { $('gst').innerHTML = '<p class="muted">No GST activity this month.</p>'; return; }
+  $('gst').innerHTML = `<table><tr><th>Outward taxable</th><th class="num">Output CGST</th><th class="num">Output SGST</th><th class="num">ITC CGST</th><th class="num">ITC SGST</th><th class="num">Net tax</th></tr>
+  <tr><td>₹${money(r.outward_taxable)}</td><td class="num">₹${money(r.output_cgst)}</td><td class="num">₹${money(r.output_sgst)}</td><td class="num">₹${money(r.itc_cgst)}</td><td class="num">₹${money(r.itc_sgst)}</td><td class="num">₹${money(r.net_tax_before_carry)}</td></tr></table>`;
+}
+
+function renderTable(id, data, cols) {
+  if (!data || !data.length) { $(id).innerHTML = '<p class="muted">No records this month.</p>'; return; }
+  const head = cols.map(c => `<th class="${c[2]||''}">${esc(c[0])}</th>`).join('');
+  const body = data.map(r => '<tr>' + cols.map(c => `<td class="${c[2]||''}">${c[2]==='num' ? '₹'+money(r[c[1]]) : esc(r[c[1]])}</td>`).join('') + '</tr>').join('');
+  $(id).innerHTML = `<div style="overflow-x:auto"><table><tr>${head}</tr>${body}</table></div>`;
+  rows[id] = { data, cols };
+}
+
+function csv(id) {
+  const r = rows[id]; if (!r) return;
+  const head = r.cols.map(c => c[0]).join(',');
+  const lines = r.data.map(x => r.cols.map(c => '"' + String(x[c[1]] ?? '').replace(/"/g,'""') + '"').join(','));
+  const blob = new Blob(['\uFEFF' + [head, ...lines].join('\n')], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = id + '_' + $('month').value + '.csv'; a.click();
+}
+
+// Resume an existing session in this browser tab only
+const saved = sessionStorage.getItem('owner_view_token');
+if (saved) { token = saved; showApp(); }
+</script>
+</body></html>
